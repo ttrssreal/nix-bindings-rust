@@ -143,6 +143,7 @@ use nix_bindings_util::string_return::{
     callback_get_result_string, callback_get_result_string_data,
 };
 use nix_bindings_util::{check_call, check_call_opt_key, result_string_init};
+use std::collections::BTreeMap;
 use std::ffi::{c_char, CString};
 use std::iter::FromIterator;
 use std::os::raw::c_uint;
@@ -247,6 +248,7 @@ impl Drop for EvalStateRef {
 pub struct EvalStateBuilder {
     eval_state_builder: *mut raw::eval_state_builder,
     lookup_path: Vec<CString>,
+    fetcher_settings: BTreeMap<CString, CString>,
     load_ambient_settings: bool,
     store: Store,
 }
@@ -269,6 +271,7 @@ impl EvalStateBuilder {
             store,
             eval_state_builder,
             lookup_path: Vec::new(),
+            fetcher_settings: BTreeMap::new(),
             load_ambient_settings: true,
         })
     }
@@ -283,6 +286,16 @@ impl EvalStateBuilder {
             })
             .collect::<Result<_>>()?;
         self.lookup_path = lookup_path;
+        Ok(self)
+    }
+    pub fn fetcher_setting(mut self, key: &str, value: &str) -> Result<Self> {
+        let key_cstr = CString::new(key).with_context(|| {
+            format!("EvalStateBuilder::fetcher_setting: key `{key}` contains null byte")
+        })?;
+        let value_cstr = CString::new(value).with_context(|| {
+            format!("EvalStateBuilder::fetcher_setting: value `{value}` contains null byte")
+        })?;
+        self.fetcher_settings.insert(key_cstr, value_cstr);
         Ok(self)
     }
     /// Sets whether to load settings from the ambient environment.
@@ -309,6 +322,26 @@ impl EvalStateBuilder {
                     &mut context,
                     self.eval_state_builder
                 ))?;
+            }
+        }
+
+        if !self.fetcher_settings.is_empty() {
+            let settings = unsafe {
+                check_call!(raw::eval_state_builder_get_nix_fetchers_settings(
+                    &mut context,
+                    self.eval_state_builder
+                ))?
+            };
+
+            for (key, value) in &self.fetcher_settings {
+                unsafe {
+                    check_call!(nix_bindings_util::raw_sys::abstract_settings_set(
+                        &mut context,
+                        settings,
+                        key.as_ptr(),
+                        value.as_ptr()
+                    ))?;
+                }
             }
         }
 
@@ -2919,6 +2952,54 @@ mod tests {
             es.force(&v).unwrap();
             let i = es.require_int(&v).unwrap();
             assert_eq!(i, 42);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg(nix_at_least = "2.26")]
+    fn eval_state_builder_set_fetcher_setting() {
+        gc_registering_current_thread(|| {
+            let mut store = Store::open(None, HashMap::new()).unwrap();
+            let mut es = EvalStateBuilder::new(store.clone())
+                .unwrap()
+                .fetcher_setting("tarball-ttl", "0")
+                .unwrap()
+                .build()
+                .unwrap();
+
+            // Use builtins.toFile to create a file in the store.
+            // This operation requires readOnlyMode = false to succeed.
+            let expr = r#"builtins.toFile "test-file.txt" "test content""#;
+
+            // Evaluate the expression
+            let value = es.eval_from_string(expr, "<test>").unwrap();
+
+            // Realise the string to get the path and associated store paths
+            let realised = es.realise_string(&value, false).unwrap();
+
+            // Verify we got exactly one store path
+            assert_eq!(
+                realised.paths.len(),
+                1,
+                "Expected 1 store path, got {}",
+                realised.paths.len()
+            );
+
+            // Get the physical filesystem path for the store path
+            // In a relocated store, this differs from realised.s
+            let physical_path = store.real_path(&realised.paths[0]).unwrap();
+
+            // Verify the store path actually exists on disk
+            assert!(
+                std::path::Path::new(&physical_path).exists(),
+                "Store path should exist: {}",
+                physical_path
+            );
+
+            // Verify the content was written correctly
+            let store_content = std::fs::read_to_string(&physical_path).unwrap();
+            assert_eq!(store_content, "test content");
         })
         .unwrap();
     }
